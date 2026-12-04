@@ -36,3 +36,12 @@ logs/
 htmlcov/
 .tox/
 .nox/
+
+# Live secret material — never commit (values live only on the host)
+secrets/
+*.secret
+*.secrets
+.env
+.env.*
+*_secret
+.strongswan-dae-secret
