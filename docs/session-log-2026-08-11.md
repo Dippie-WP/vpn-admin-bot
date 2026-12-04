@@ -22,7 +22,7 @@ Bot file: `/opt/vpn-portal/bot.py`
 | B | `Unknown column 'is_archived' in 'SELECT'` in cmd_customers | Drop `is_archived` from SELECT + remove Archived line from cmd_customer | bot.py:197,250 |
 | C | `[sudo] password for vpn-portal:` in /disconnect CoA | Create `/etc/sudoers.d/vpn-portal` with `NOPASSWD: /usr/bin/radclient` | (host file, not bot.py) |
 | D | `/disconnect` uses port 3779 (wrong) | Change to `127.0.0.1:3799` (charon DAE listener) | bot.py:437 |
-| E | `/disconnect` missing CoA secret | Add `"b305c63a5010d2c309e29df7bab0fe66"` as positional arg | bot.py:439 |
+| E | `/disconnect` missing CoA secret | Add the `$DAE_SECRET` value as positional arg | bot.py:439 |
 | F | `Unknown column 'calledstationid' in 'radpostauth'` in cmd_logs | Replace `calledstationid, callingstationid` → `class` | bot.py:478,490 — **MISSED IN INITIAL AUDIT**, caught in 2nd dry-run |
 
 **Final bot.py SHA256:** `600a8becf708ec45118a819563736dfce42ff429fc4ce54df533aa6eb4b37366`
@@ -55,7 +55,7 @@ Portal file: `/opt/vpn-portal/app.py`
 - **Bot webhook:** `https://myvpn.databyte.co.za/telegram/webhook/cf664b269f46da926f45aeae437c1f58c9463dad328a9855e19fbacfdce6cd40`
 - **Bot token file:** `/etc/databyte-vpn-bot/telegram_token` (chmod 600, owner vpn-portal)
 - **Telegram bot:** chat_id 7748884597 (Zun), whitelist-only via `filters.User(user_id=ALLOWED_CHAT_ID)`
-- **charon DAE listener:** `127.0.0.1:3799`, secret `b305c63a5010d2c309e29df7bab0fe66` (NOT the FreeRADIUS localhost secret)
+- **charon DAE listener:** `127.0.0.1:3799`, secret from `$DAE_SECRET` (NOT the FreeRADIUS localhost secret)
 - **charon socket:** TCP on 127.0.0.1:4502 (not default unix socket) — all `swanctl --list-sas` calls need `--uri tcp://127.0.0.1:4502`
 - **rw-eap.conf path:** `/opt/strongswan-vpn-gateway/docker/swanctl/conf.d/rw-eap.conf` (on host, bind-mounted to strongswan container)
 - **FreeRADIUS:** 1812/1813/18120 (auth/acct/status), no CoA listener on 3779 (charon handles DAE on 3799)

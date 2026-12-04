@@ -20,7 +20,7 @@ A whitelist-only Telegram bot (chat_id `7748884597` = Zun) that exposes 15 comma
 | `/creds <id\|name>` | Fetch current creds from `rw-eap.conf` (auto-deletes after 60s) |
 | `/disable <id\|name>` | Set `is_active=0` |
 | `/enable <id\|name>` | Set `is_active=1` |
-| `/disconnect <name>` | Send CoA Disconnect-Request to charon on `127.0.0.1:3799` via `sudo radclient` (with `b305c63a5010d2c309e29df7bab0fe66` secret) |
+| `/disconnect <name>` | Send CoA Disconnect-Request to charon on `127.0.0.1:3799` via `sudo radclient` (with the `$DAE_SECRET` secret) |
 | `/logs <name> [n=20]` | Last N radpostauth entries for that user |
 
 The bot is the only way customers are created in the portal — it writes to 4 tables (`customers`, `users`, `devices`, `radcheck` + `radusergroup`) and appends an `eap-<customer>-<device>` block to `rw-eap.conf` atomically, then reloads charon creds.
@@ -94,7 +94,7 @@ The first audit pass (synthetic JSON tests) **falsely claimed "Bot is LIVE"** �
 | B | bot | `Unknown column 'is_archived' in 'SELECT'` in `cmd_customers` | Drop `is_archived` from SELECT + remove Archived line from `cmd_customer` | bot.py:197,250 |
 | C | infra | `[sudo] password for vpn-portal:` in `/disconnect` CoA | `/etc/sudoers.d/vpn-portal` with `NOPASSWD: /usr/b…ent` | (host file) |
 | D | bot | `/disconnect` uses port 3779 (wrong) | Change to `127.0.0.1:3799` (charon DAE listener) | bot.py:437 |
-| E | bot | `/disconnect` missing CoA secret | Add `"b305c63a5010d2c309e29df7bab0fe66"` as positional arg | bot.py:439 |
+| E | bot | `/disconnect` missing CoA secret | Add the `$DAE_SECRET` value as positional arg | bot.py:439 |
 | F | bot | `Unknown column 'calledstationid' in radpostauth` in `cmd_logs` | Replace `calledstationid, callingstationid` → `class` | bot.py:478,490 — **MISSED IN INITIAL AUDIT**, caught in 2nd dry-run |
 | 1 | portal | `bash: cat > ...tmp-XXXXX: No such file or directory` for EAP block write | `shq()` in `_run_remote` was wrapping args in single quotes. `subprocess.run([...])` passes quotes verbatim to SSH → remote shell sees `'cat > FILE'` and tries to execute it. | `shq()` returns `s` unchanged |
 | 2 | portal | `create_client` has no transaction — radcheck INSERT commits separately, leaks orphans if EAP write fails | `add_customer_radcheck` uses own `_db()` with explicit `conn.commit()` | Wrap all DB writes in `with portal_auth._engine().begin() as _tx_conn:`, parametrize queries, inline radcheck/usergroup INSERTs |
@@ -142,7 +142,7 @@ The first audit pass (synthetic JSON tests) **falsely claimed "Bot is LIVE"** �
 ### Accounts/credentials
 - **Telegram bot token** from @BotFather (stored in `/etc/databyte-vpn-bot/telegram_token`, chmod 600, owner `vpn-portal:vpn-portal`)
 - **Telegram chat_id** of the admin (Zun's: `7748884597`) — the only whitelisted user
-- **DAE CoA shared secret** for charon (`b305c63a5010d2c309e29df7bab0fe66`) — defined in `/etc/strongswan.d/10-eap-radius.conf` inside the strongSwan container's `/etc/strongswan.d/`, bind-mounted from `/opt/strongswan-vpn-gateway/docker/strongswan.d/10-eap-radius.conf` on the host
+- **DAE CoA shared secret** for charon (from `$DAE_SECRET`; charon's copy in) — defined in `/etc/strongswan.d/10-eap-radius.conf` inside the strongSwan container's `/etc/strongswan.d/`, bind-mounted from `/opt/strongswan-vpn-gateway/docker/strongswan.d/10-eap-radius.conf` on the host
 
 ### Storage
 - **Workspace** at `/root/.openclaw/workspace/projects/vpn-admin-bot/` (this directory)
