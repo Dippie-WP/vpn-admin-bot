@@ -3722,11 +3722,12 @@ def _pay_base():
 
 
 async def cmd_payments(update, context):
-    """/payments -> totals by currency; /payments <client> -> that client's history."""
+    """/payments -> line-by-line ledger, newest first (ID/customer/date/amount);
+       /payments all -> up to 200 rows; /payments <client> -> that client's history."""
     audit("payments")
     import app
     a = context.args or []
-    if a:
+    if a and a[0].lower() not in ("all", "list"):
         cid, name = _resolve_customer(a[0])
         if cid is not None:
             rows = app.db_query("SELECT id, invoice_no, paid_date, amount, currency, method, reference, tier_name, kind, void_of FROM customer_payments WHERE customer_id = ? ORDER BY id DESC LIMIT 50", (cid,))
@@ -3748,13 +3749,26 @@ async def cmd_payments(update, context):
             lines.append(("%s %s %s %s%s" % (inv, r["paid_date"], _money(r["amount"], r["currency"]), extra, tag)).rstrip())
         await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
         return
-    allrows = app.db_query("SELECT currency, COUNT(*) n, COALESCE(SUM(amount),0) total " + _pay_base() + " GROUP BY currency ORDER BY currency")
-    mrows = app.db_query("SELECT currency, COUNT(*) n, COALESCE(SUM(amount),0) total " + _pay_base() + " AND DATE_FORMAT(paid_date,'%Y-%m')=DATE_FORMAT(CURDATE(),'%Y-%m') GROUP BY currency ORDER BY currency")
-    tc = app.db_query("SELECT COUNT(*) n " + _pay_base())
-    lines = ["*Payments received*", "All-time: %d payment(s)" % (tc[0]["n"] if tc else 0)]
-    lines += (["  %s \u2014 %s (%d)" % (r["currency"] or "?", _money(r["total"], r["currency"]), r["n"]) for r in allrows] or ["  (none yet)"])
-    lines.append("\nThis month:")
-    lines += (["  %s \u2014 %s (%d)" % (r["currency"] or "?", _money(r["total"], r["currency"]), r["n"]) for r in mrows] or ["  (none yet)"])
+    limit = 200 if (a and a[0].lower() in ("all", "list")) else 30
+    cnt = app.db_query("SELECT COUNT(*) n " + _pay_base())
+    byc = app.db_query("SELECT currency, COUNT(*) n, COALESCE(SUM(amount),0) total " + _pay_base() + " GROUP BY currency ORDER BY currency")
+    rows = app.db_query("SELECT id, invoice_no, customer_name, paid_date, amount, currency "
+                        + _pay_base() + " ORDER BY id DESC LIMIT %d" % limit)
+    vd = app.db_query("SELECT COUNT(*) n FROM customer_payments WHERE void_of IS NOT NULL")
+    if not rows:
+        await update.message.reply_text("No payments recorded yet."); return
+    n_all = cnt[0]["n"] if cnt else 0
+    totals = ", ".join("%s (%d)" % (_money(r["total"], r["currency"]), r["n"]) for r in byc) or "0"
+    lines = ["*Payments received* \u2014 %d total, %s" % (n_all, totals), ""]
+    for r in rows:
+        inv = r.get("invoice_no") or ("#%s" % r["id"])
+        lines.append("%s \u00b7 %s \u00b7 %s \u00b7 %s" % (
+            _md(inv), _md(r["customer_name"]), str(r["paid_date"]), _money(r["amount"], r["currency"])))
+    if n_all > len(rows):
+        lines.append("")
+        lines.append("_showing newest %d of %d \u2014 /payments all (cap 200), or /payments <client>_" % (len(rows), n_all))
+    if vd and vd[0]["n"]:
+        lines.append("_%d voided payment(s) excluded_" % vd[0]["n"])
     await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
 
 
@@ -3832,7 +3846,7 @@ async def cmd_paidundo(update, context):
 
 BOT_COMMANDS = [
     ("paid",      cmd_paid,      "Record a client payment (wizard)"),
-    ("payments",  cmd_payments,  "Payments report / a client history"),
+    ("payments",  cmd_payments,  "Payments ledger (line by line) / a client history"),
     ("account",   cmd_account,   "Invoices + renewals + payments for a client"),
     ("dues",      cmd_dues,      "Active clients due within 7 days"),
     ("paidundo",  cmd_paidundo,  "Void a payment (appends a VOID row)"),
