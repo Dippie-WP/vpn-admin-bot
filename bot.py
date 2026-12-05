@@ -14,6 +14,8 @@ Commands:
   /creds <id|name|eap-identity> - fetch current creds from rw-eap.conf (auto-delete 60s)
   /disable <id|name> - set is_active=0
   /enable <id|name> - set is_active=1
+  /freeze <id|name> [30m|2h|7d] - TEMP suspend: deny new tunnels, auto-lifts
+  /unfreeze <id|name> - lift a freeze (credentials untouched)
   /disconnect <name> - CoA kick via radclient 127.0.0.1:3779
   /logs <name> [n=20] - last N radpostauth entries
 """
@@ -298,6 +300,14 @@ def _block_user(eap_identity: str, source_ip: str, block_seconds: int) -> None:
                     "ON DUPLICATE KEY UPDATE value=%s",
                     (eap_identity, "Auth-Type", ":=", "Reject", "Reject"),
                 )
+                # Record the block as a lock, so unfreeze can tell a 60s block
+                # apart from a long freeze on the same identity.
+                cur.execute(
+                    "INSERT INTO identity_locks (username, kind, until_dt, actor) "
+                    "VALUES (%s, 'block', DATE_ADD(UTC_TIMESTAMP(), INTERVAL %s SECOND), 'bot:disconnect') "
+                    "ON DUPLICATE KEY UPDATE until_dt=VALUES(until_dt)",
+                    (eap_identity, int(block_seconds)),
+                )
         finally:
             conn.close()
 
@@ -380,12 +390,28 @@ def _unblock_user(eap_identity: str, source_ip: str) -> None:
         )
         try:
             with conn.cursor() as cur:
-                # Layer 1 revert: DELETE the Auth-Type=Reject row
+                # Layer 1 revert: drop THIS block's lock, then remove the
+                # Auth-Type=Reject row only if no lock of any kind is left --
+                # otherwise a 60s block would silently cancel a long freeze.
                 cur.execute(
-                    "DELETE FROM radcheck "
-                    "WHERE username = %s AND attribute = %s AND value = %s",
-                    (eap_identity, "Auth-Type", "Reject"),
+                    "DELETE FROM identity_locks WHERE username = %s AND kind = 'block'",
+                    (eap_identity,),
                 )
+                cur.execute(
+                    "SELECT 1 FROM identity_locks WHERE username = %s LIMIT 1",
+                    (eap_identity,),
+                )
+                if cur.fetchone() is None:
+                    cur.execute(
+                        "DELETE FROM radcheck "
+                        "WHERE username = %s AND attribute = %s AND value = %s",
+                        (eap_identity, "Auth-Type", "Reject"),
+                    )
+                else:
+                    logger.info(
+                        "_unblock_user: keeping Auth-Type=Reject for %s (another lock remains)",
+                        eap_identity,
+                    )
         finally:
             conn.close()
 
@@ -436,9 +462,13 @@ def _startup_recover_orphaned_blocks() -> None:
     """
     try:
         import app
+        # Only clear rows that belong to NO lock: a legit freeze must survive a
+        # bot restart. (The old code deleted EVERY Reject row at startup, which
+        # would have silently lifted any long freeze.)
         rows = app.db_query(
-            "SELECT username FROM radcheck "
-            "WHERE attribute = 'Auth-Type' AND value = 'Reject'",
+            "SELECT r.username FROM radcheck r "
+            "WHERE r.attribute = 'Auth-Type' AND r.value = 'Reject' "
+            "AND NOT EXISTS (SELECT 1 FROM identity_locks l WHERE l.username = r.username)",
             (),
         )
         for row in rows:
@@ -675,6 +705,7 @@ async def cmd_start(update, context):
         "/create <name> [display] - new customer\n"
         "/creds <id|name|eap-identity> - fetch creds (auto-del 60s)\n"
         "/disable /enable <id|name>\n"
+        "/freeze <id|name> [30m|2h|7d] / /unfreeze <id|name>\n"
         "/disconnect <name> - CoA kick\n"
         "/logs <name> [n]"
     )
@@ -839,8 +870,10 @@ async def cmd_customers(update, context):
     SAST = timezone(timedelta(hours=2))
 
     rows = app.db_query(
-        "SELECT id, name, display_name, is_active, created_at, last_session_at "
-        "FROM customers WHERE COALESCE(is_operator, 0) = 0 ORDER BY id"
+        "SELECT c.id, c.name, c.display_name, c.is_active, c.created_at, c.last_session_at, "
+        "(SELECT MAX(l.until_dt) FROM identity_locks l WHERE l.kind = 'freeze' "
+        " AND (l.username = c.name OR l.username LIKE CONCAT(c.name, '-%'))) AS freeze_until "
+        "FROM customers c WHERE COALESCE(c.is_operator, 0) = 0 ORDER BY c.id"
     )
     if not rows:
         await update.message.reply_text("No customers.")
@@ -871,7 +904,9 @@ async def cmd_customers(update, context):
         else:
             flag = "R"  # red disabled
         name_disp = c.get("display_name") or ""
-        lines.append(f"[{flag}] `{c['id']}` `{c['name']}` - {_md(name_disp)}")
+        fz = c.get("freeze_until")
+        fz_tag = f" ❄ frozen to {fz} UTC" if fz else ""
+        lines.append(f"[{flag}] `{c['id']}` `{c['name']}` - {_md(name_disp)}{fz_tag}")
         lines.append(f"Created: {fmt_created(c.get('created_at'))} · Last session: {fmt_last_session(c.get('last_session_at'))}")
         lines.append("------")
     await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
@@ -1671,6 +1706,98 @@ async def cmd_enable(update, context):
         cid = rows[0]["id"]
     app.db_exec("UPDATE customers SET is_active = 1 WHERE id = ?", (cid,))
     await update.message.reply_text(f"Enabled customer id=`{cid}`.")
+
+
+def _parse_duration(text, default_minutes=1440):
+    """'30m' / '2h' / '7d' / '90' -> minutes. Raises ValueError on junk."""
+    s = (text or "").strip().lower()
+    if not s:
+        return default_minutes
+    unit = s[-1]
+    try:
+        if unit == "m":
+            n = int(s[:-1])
+        elif unit == "h":
+            n = int(s[:-1]) * 60
+        elif unit == "d":
+            n = int(s[:-1]) * 1440
+        else:
+            n = int(s)
+    except ValueError:
+        raise ValueError("duration must look like 30m, 2h, 7d or a number of minutes")
+    if n <= 0 or n > 60 * 24 * 30:
+        raise ValueError("duration must be between 1 minute and 30 days")
+    return n
+
+
+async def cmd_freeze(update, context):
+    """TEMP suspend: deny NEW authentications until the duration elapses.
+
+    Credentials are never touched (see freeze.py) -- unfreeze is a delete, so
+    the device reconnects with the profile it already has. The live session is
+    dropped first so the customer cannot keep riding an established tunnel.
+    """
+    if not context.args:
+        await update.message.reply_text("Usage: /freeze <id|name> [30m|2h|7d] [reason]")
+        return
+    arg = context.args[0]
+    dur = context.args[1] if len(context.args) > 1 else "24h"
+    reason = " ".join(context.args[2:]) or None
+    try:
+        minutes = _parse_duration(dur)
+    except ValueError as e:
+        await update.message.reply_text(f"Bad duration: {e}")
+        return
+    import freeze as freeze_mod
+    operator = getattr(update.effective_user, "username", None) or str(update.effective_user.id)
+    audit("freeze", arg=arg, minutes=minutes)
+    conn = freeze_mod.connect()
+    try:
+        res = freeze_mod.freeze(conn, arg, minutes, actor=f"telegram:{operator}", reason=reason)
+    except ValueError as e:
+        await update.message.reply_text(f"Freeze refused: {e}")
+        return
+    finally:
+        conn.close()
+    kicked = 0
+    for ident in res["identities"]:
+        try:
+            ok, _msg = disconnect_via_coa(ident)
+            kicked += 1 if ok else 0
+        except Exception as e:
+            logger.warning(f"freeze: disconnect {ident} failed: {e}")
+    await update.message.reply_text(
+        f"❄ Frozen `{res['customer']}` (id={res['customer_id']}) - "
+        f"{len(res['identities'])} identity(ies), lifts {res['until']} UTC, "
+        f"{kicked} live session(s) dropped.\n"
+        f"Credentials unchanged; `/unfreeze {res['customer']}` to lift early."
+        + (f"\nNote: {reason}" if reason else "")
+    )
+
+
+async def cmd_unfreeze(update, context):
+    if not context.args:
+        await update.message.reply_text("Usage: /unfreeze <id|name>")
+        return
+    arg = context.args[0]
+    import freeze as freeze_mod
+    operator = getattr(update.effective_user, "username", None) or str(update.effective_user.id)
+    audit("unfreeze", arg=arg)
+    conn = freeze_mod.connect()
+    try:
+        res = freeze_mod.unfreeze(conn, arg, actor=f"telegram:{operator}")
+    except ValueError as e:
+        await update.message.reply_text(f"Unfreeze refused: {e}")
+        return
+    finally:
+        conn.close()
+    if not res["identities"]:
+        await update.message.reply_text(f"`{res['customer']}` was not frozen.")
+        return
+    await update.message.reply_text(
+        f"☀ Unfrozen `{res['customer']}` - {len(res['identities'])} identity(ies) released. "
+        f"Credentials were never changed; the device reconnects with its existing profile."
+    )
 
 
 def disconnect_via_coa(eap_identity: str, block_seconds: int = 0) -> tuple[bool, str]:
@@ -3719,6 +3846,8 @@ BOT_COMMANDS = [
     ("creds",      cmd_creds,      "Show credentials for a customer/device"),
     ("disable",    cmd_disable,    "Disable a customer or device"),
     ("enable",     cmd_enable,     "Re-enable a customer or device"),
+    ("freeze",     cmd_freeze,     "Temporary freeze: deny new tunnels, auto-lifts"),
+    ("unfreeze",   cmd_unfreeze,   "Lift a freeze (credentials untouched)"),
     ("disconnect", cmd_disconnect, "Force-disconnect a live session"),
     ("logs",       cmd_logs,       "Recent RADIUS auth events (last 30, 7d)"),
     ("bake",       cmd_bake,       "Generate a baked Windows .ps1 installer for a customer"),

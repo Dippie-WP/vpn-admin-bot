@@ -1,0 +1,19 @@
+[Unit]
+Description=VPN portal freeze sweeper — auto-lift expired temporary freezes
+Documentation=file:///opt/vpn-portal/README.md
+After=network.target mariadb.service
+
+[Service]
+Type=oneshot
+User=vpn-portal
+Group=vpn-portal
+WorkingDirectory=/opt/vpn-portal
+EnvironmentFile=/etc/vpn-portal.env
+Environment="PATH=/opt/vpn-portal/.venv/bin:/usr/bin"
+ExecStart=/opt/vpn-portal/.venv/bin/python3 /opt/vpn-portal/freeze.py --sweep
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=freeze-sweeper
+
+# A failed sweep is retried on the next tick; it must never take anything down.
+SuccessExitStatus=0 2
