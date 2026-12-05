@@ -3594,7 +3594,10 @@ async def cmd_audit(update, context):
 # ================= Customer payments (RECORDS ONLY — no behaviour change) =================
 # Append-only log kept purely for records. Nothing here touches expiry, RADIUS, charon or
 # the tunnel; the only external read is customers(name/display_name) and tiers(price hint).
-PD_SELECT, PD_TIER, PD_AMOUNT, PD_CUR, PD_CONFIRM = range(30, 35)
+PD_SELECT, PD_TIER, PD_AMOUNT, PD_CUR, PD_CONFIRM, PD_TYPE = range(30, 36)
+
+# Pay-type buttons for the /paid wizard (stored verbatim in customer_payments.method).
+PD_TYPES = ["Cash", "EFT", "Card", "PayPal", "Debit order", "Other"]
 FZ_PICK, FZ_DUR, FZ_CONFIRM, UFZ_PICK, UFZ_CONFIRM = range(40, 45)
 
 # Duration buttons offered by the /freeze wizard (label, minutes).
@@ -3746,7 +3749,7 @@ def _pd_reset(context):
 
 
 def _pd_pick_text(custs):
-    return "*[1/5] Record a payment* — tap the client:\n\n" + "\n".join(
+    return "*[1/6] Record a payment* — tap the client:\n\n" + "\n".join(
         "%d. `%s`" % (i + 1, (c.get("display_name") or c["name"])) for i, c in enumerate(custs[:40]))
 
 
@@ -3784,7 +3787,7 @@ def _pd_confirm_kb():
 
 
 def _pd_summary(context):
-    return ("*[5/5] Confirm?*\n\n"
+    return ("*[6/6] Confirm?*\n\n"
             "Client: `%s` (id=`%s`)\n"
             "Tier: `%s`\n"
             "Amount: `%s`\n"
@@ -3844,7 +3847,7 @@ async def pd_client_selected(update, context):
     context.user_data["pd_cid"] = cid
     context.user_data["pd_name"] = rows[0].get("display_name") or rows[0]["name"]
     tiers = _pd_tiers()
-    await _safe_edit_text(q, "*[2/5] Tier for `%s`* \u2014 tap one:" % context.user_data["pd_name"],
+    await _safe_edit_text(q, "*[2/6] Tier for `%s`* \u2014 tap one:" % context.user_data["pd_name"],
                           parse_mode=ParseMode.MARKDOWN, reply_markup=_pd_tier_kb(tiers))
     return PD_TIER
 
@@ -3863,9 +3866,14 @@ async def pd_tier_chosen(update, context):
             context.user_data["pd_tierlabel"] = r[0].get("display_name") or r[0]["name"]
     context.user_data["pd_tiername"] = tier_name
     hint = (" (tier price R%s)" % context.user_data["pd_tierprice"]) if context.user_data.get("pd_tierprice") else ""
-    await _safe_edit_text(q, "*[3/5] Amount paid for `%s`*%s\nType the amount, e.g. `250`." % (
+    await _safe_edit_text(q, "*[3/6] Amount paid for `%s`*%s\nType the amount, e.g. `250`." % (
         context.user_data.get("pd_name", "?"), hint), parse_mode=ParseMode.MARKDOWN)
     return PD_AMOUNT
+
+
+def _pd_type_kb():
+    return InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data="pdy:%d" % i)]
+                                 for i, label in enumerate(PD_TYPES)])
 
 
 async def pd_amount_entered(update, context):
@@ -3876,7 +3884,7 @@ async def pd_amount_entered(update, context):
         await update.message.reply_text("That is not a number \u2014 type the amount again, e.g. 250")
         return PD_AMOUNT
     context.user_data["pd_amount"] = amount
-    await update.message.reply_text("*[4/5] Currency?*", parse_mode=ParseMode.MARKDOWN, reply_markup=_pd_cur_kb())
+    await update.message.reply_text("*[4/6] Currency?*", parse_mode=ParseMode.MARKDOWN, reply_markup=_pd_cur_kb())
     return PD_CUR
 
 
@@ -3888,6 +3896,22 @@ async def pd_cur_chosen(update, context):
         await _safe_edit_text(q, "Unknown currency."); _pd_reset(context)
         return ConversationHandler.END
     context.user_data["pd_cur"] = cur
+    await _safe_edit_text(q, "*[5/6] How was it paid?*", parse_mode=ParseMode.MARKDOWN, reply_markup=_pd_type_kb())
+    return PD_TYPE
+
+
+async def pd_type_chosen(update, context):
+    """[5/6] pay type -> store it, then show the confirm summary."""
+    q = update.callback_query
+    await q.answer()
+    try:
+        idx = int(q.data.split(":", 1)[1])
+    except (IndexError, ValueError):
+        idx = -1
+    if idx < 0 or idx >= len(PD_TYPES):
+        await _safe_edit_text(q, "Unknown pay type."); _pd_reset(context)
+        return ConversationHandler.END
+    context.user_data["pd_method"] = PD_TYPES[idx]
     await _safe_edit_text(q, _pd_summary(context), parse_mode=ParseMode.MARKDOWN, reply_markup=_pd_confirm_kb())
     return PD_CONFIRM
 
@@ -3902,7 +3926,8 @@ async def pd_confirm(update, context):
         await _safe_edit_text(q, "Wizard state lost \u2014 send /paid again."); _pd_reset(context)
         return ConversationHandler.END
     name = context.user_data.get("pd_name", "?")
-    pid, inv = _insert_payment(cid, name, amount, cur, context.user_data.get("pd_tiername"), None, None, update)
+    pid, inv = _insert_payment(cid, name, amount, cur, context.user_data.get("pd_tiername"),
+                               context.user_data.get("pd_method"), None, update)
     audit("paid", customer_id=cid, amount=amount, currency=cur, via="wizard", invoice_no=inv,
           operator=update.effective_user.username if update.effective_user else None)
     await _safe_edit_text(q, "Recorded %s (#%s): %s %s%s\nrecords only \u2014 nothing else changed" % (
@@ -3951,13 +3976,16 @@ def _pay_table(rows) -> str:
 
     invs = [(r.get("invoice_no") or ("#%s" % r["id"])) for r in rows]
     names = [(r.get("customer_name") or "?") for r in rows]
+    types = [(r.get("method") or "-") for r in rows]
     w_id = min(16, max(2, max(len(i) for i in invs)))
     w_nm = min(18, max(8, max(len(n) for n in names)))
-    out = [cell("ID", w_id) + "  " + cell("CUSTOMER", w_nm) + "  " + cell("DATE", 10) + "  " + cell("AMOUNT", 12, True)]
+    w_ty = min(11, max(4, max(len(t) for t in types)))
+    out = [cell("ID", w_id) + "  " + cell("CUSTOMER", w_nm) + "  " + cell("DATE", 10)
+           + "  " + cell("TYPE", w_ty) + "  " + cell("AMOUNT", 12, True)]
     out.append("-" * len(out[0]))
-    for r, i, n in zip(rows, invs, names):
+    for r, i, n, t in zip(rows, invs, names, types):
         out.append(cell(i, w_id) + "  " + cell(n, w_nm) + "  " + cell(str(r.get("paid_date") or ""), 10)
-                   + "  " + cell(_money(r.get("amount"), r.get("currency")), 12, True))
+                   + "  " + cell(t, w_ty) + "  " + cell(_money(r.get("amount"), r.get("currency")), 12, True))
     return "```\n" + "\n".join(out) + "\n```"
 
 
@@ -3992,7 +4020,7 @@ async def cmd_payments(update, context):
     limit = 200 if (a and a[0].lower() in ("all", "list")) else 30
     cnt = app.db_query("SELECT COUNT(*) n " + _pay_base())
     byc = app.db_query("SELECT currency, COUNT(*) n, COALESCE(SUM(amount),0) total " + _pay_base() + " GROUP BY currency ORDER BY currency")
-    rows = app.db_query("SELECT id, invoice_no, customer_name, paid_date, amount, currency "
+    rows = app.db_query("SELECT id, invoice_no, customer_name, paid_date, amount, currency, method "
                         + _pay_base() + " ORDER BY id DESC LIMIT %d" % limit)
     vd = app.db_query("SELECT COUNT(*) n FROM customer_payments WHERE void_of IS NOT NULL")
     if not rows:
@@ -4315,6 +4343,8 @@ def build_application() -> Application:
             PD_CUR: [CallbackQueryHandler(pd_cur_chosen, pattern=r"^pdc:"),
                      CallbackQueryHandler(pd_back, pattern=r"^pdb$"),
                      CallbackQueryHandler(pd_cancel, pattern=r"^pdx$")],
+            PD_TYPE: [CallbackQueryHandler(pd_type_chosen, pattern=r"^pdy:\d+$"),
+                      CallbackQueryHandler(pd_cancel, pattern=r"^pdx$")],
             PD_CONFIRM: [CallbackQueryHandler(pd_confirm, pattern=r"^pdk$"),
                          CallbackQueryHandler(pd_cancel, pattern=r"^pdx$")],
         },
