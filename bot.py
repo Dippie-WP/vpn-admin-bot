@@ -4021,7 +4021,8 @@ async def cmd_payments(update, context):
     cnt = app.db_query("SELECT COUNT(*) n " + _pay_base())
     byc = app.db_query("SELECT currency, COUNT(*) n, COALESCE(SUM(amount),0) total " + _pay_base() + " GROUP BY currency ORDER BY currency")
     rows = app.db_query("SELECT id, invoice_no, customer_name, paid_date, amount, currency, method "
-                        + _pay_base() + " ORDER BY id DESC LIMIT %d" % limit)
+                        + _pay_base()
+                        + " ORDER BY (invoice_no IS NULL), invoice_no DESC, id DESC LIMIT %d" % limit)
     vd = app.db_query("SELECT COUNT(*) n FROM customer_payments WHERE void_of IS NOT NULL")
     if not rows:
         await update.message.reply_text("No payments recorded yet."); return
