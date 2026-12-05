@@ -3721,6 +3721,32 @@ def _pay_base():
             "AND id NOT IN (SELECT void_of FROM customer_payments WHERE void_of IS NOT NULL)")
 
 
+def _pay_table(rows) -> str:
+    """Fixed-width ledger inside a Markdown code fence.
+
+    Telegram renders bot text in a proportional font, so columns only line up
+    inside a code block. Values are truncated rather than escaped: a backslash
+    shows literally inside a code span, and a stray backtick would break the
+    fence -- so backticks are replaced.
+    """
+    def cell(v, width, right=False):
+        s = str(v).replace("`", "'")
+        if len(s) > width:
+            s = s[:width - 1] + "\u2026"
+        return s.rjust(width) if right else s.ljust(width)
+
+    invs = [(r.get("invoice_no") or ("#%s" % r["id"])) for r in rows]
+    names = [(r.get("customer_name") or "?") for r in rows]
+    w_id = min(16, max(2, max(len(i) for i in invs)))
+    w_nm = min(18, max(8, max(len(n) for n in names)))
+    out = [cell("ID", w_id) + "  " + cell("CUSTOMER", w_nm) + "  " + cell("DATE", 10) + "  " + cell("AMOUNT", 12, True)]
+    out.append("-" * len(out[0]))
+    for r, i, n in zip(rows, invs, names):
+        out.append(cell(i, w_id) + "  " + cell(n, w_nm) + "  " + cell(str(r.get("paid_date") or ""), 10)
+                   + "  " + cell(_money(r.get("amount"), r.get("currency")), 12, True))
+    return "```\n" + "\n".join(out) + "\n```"
+
+
 async def cmd_payments(update, context):
     """/payments -> line-by-line ledger, newest first (ID/customer/date/amount);
        /payments all -> up to 200 rows; /payments <client> -> that client's history."""
@@ -3759,17 +3785,23 @@ async def cmd_payments(update, context):
         await update.message.reply_text("No payments recorded yet."); return
     n_all = cnt[0]["n"] if cnt else 0
     totals = ", ".join("%s (%d)" % (_money(r["total"], r["currency"]), r["n"]) for r in byc) or "0"
-    lines = ["*Payments received* \u2014 %d total, %s" % (n_all, totals), ""]
-    for r in rows:
-        inv = r.get("invoice_no") or ("#%s" % r["id"])
-        lines.append("%s \u00b7 %s \u00b7 %s \u00b7 %s" % (
-            _md(inv), _md(r["customer_name"]), str(r["paid_date"]), _money(r["amount"], r["currency"])))
-    if n_all > len(rows):
-        lines.append("")
-        lines.append("_showing newest %d of %d \u2014 /payments all (cap 200), or /payments <client>_" % (len(rows), n_all))
-    if vd and vd[0]["n"]:
-        lines.append("_%d voided payment(s) excluded_" % vd[0]["n"])
-    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
+    chunks = [rows[i:i + 40] for i in range(0, len(rows), 40)]
+    msgs = []
+    for idx, ch in enumerate(chunks):
+        body = _pay_table(ch)
+        if idx == 0:
+            body = "*Payments received* \u2014 %d payment(s) \u00b7 %s\n\n%s" % (n_all, totals, body)
+        if idx == len(chunks) - 1:
+            tail = []
+            if n_all > len(rows):
+                tail.append("_showing newest %d of %d \u2014 /payments all (cap 200), or /payments <client>_" % (len(rows), n_all))
+            if vd and vd[0]["n"]:
+                tail.append("_%d voided payment(s) excluded_" % vd[0]["n"])
+            if tail:
+                body += "\n\n" + "\n".join(tail)
+        msgs.append(body)
+    for m in msgs:
+        await update.message.reply_text(m, parse_mode=ParseMode.MARKDOWN)
 
 
 async def cmd_dues(update, context):
