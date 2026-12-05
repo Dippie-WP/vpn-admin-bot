@@ -156,6 +156,22 @@ def locks_for(conn, username: str) -> list:
         return cur.fetchall()
 
 
+def frozen_customers(conn) -> list:
+    """Customers holding a live freeze lock, with the latest lift time.
+
+    Used by the /unfreeze picker and the CLI. Joins on customers.name, which is
+    utf8mb4_unicode_ci like identity_locks.username (a collation mismatch here
+    raises MySQL error 1267).
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT c.id, c.name, c.display_name, MAX(l.until_dt) AS until_dt "
+            "FROM identity_locks l JOIN customers c ON c.name = l.username "
+            "WHERE l.kind = %s GROUP BY c.id, c.name, c.display_name ORDER BY c.name",
+            (KIND_FREEZE,))
+        return cur.fetchall()
+
+
 def _freeze_remaining(conn, customer_name: str) -> int:
     """How many freeze locks this customer still has (bare name + devices)."""
     with conn.cursor() as cur:

@@ -705,7 +705,7 @@ async def cmd_start(update, context):
         "/create <name> [display] - new customer\n"
         "/creds <id|name|eap-identity> - fetch creds (auto-del 60s)\n"
         "/disable /enable <id|name>\n"
-        "/freeze <id|name> [30m|2h|7d] / /unfreeze <id|name>\n"
+        "/freeze - tap a client to freeze (or /freeze <name> 24h) - /unfreeze\n"
         "/disconnect <name> - CoA kick\n"
         "/logs <name> [n]"
     )
@@ -1730,33 +1730,12 @@ def _parse_duration(text, default_minutes=1440):
     return n
 
 
-async def cmd_freeze(update, context):
-    """TEMP suspend: deny NEW authentications until the duration elapses.
-
-    Credentials are never touched (see freeze.py) -- unfreeze is a delete, so
-    the device reconnects with the profile it already has. The live session is
-    dropped first so the customer cannot keep riding an established tunnel.
-    """
-    if not context.args:
-        await update.message.reply_text("Usage: /freeze <id|name> [30m|2h|7d] [reason]")
-        return
-    arg = context.args[0]
-    dur = context.args[1] if len(context.args) > 1 else "24h"
-    reason = " ".join(context.args[2:]) or None
-    try:
-        minutes = _parse_duration(dur)
-    except ValueError as e:
-        await update.message.reply_text(f"Bad duration: {e}")
-        return
+def _do_freeze(arg, minutes, actor, reason=None):
+    """Freeze + drop the live sessions. Raises ValueError; returns the result dict."""
     import freeze as freeze_mod
-    operator = getattr(update.effective_user, "username", None) or str(update.effective_user.id)
-    audit("freeze", arg=arg, minutes=minutes)
     conn = freeze_mod.connect()
     try:
-        res = freeze_mod.freeze(conn, arg, minutes, actor=f"telegram:{operator}", reason=reason)
-    except ValueError as e:
-        await update.message.reply_text(f"Freeze refused: {e}")
-        return
+        res = freeze_mod.freeze(conn, arg, minutes, actor=actor, reason=reason)
     finally:
         conn.close()
     kicked = 0
@@ -1766,38 +1745,269 @@ async def cmd_freeze(update, context):
             kicked += 1 if ok else 0
         except Exception as e:
             logger.warning(f"freeze: disconnect {ident} failed: {e}")
-    await update.message.reply_text(
-        f"❄ Frozen `{res['customer']}` (id={res['customer_id']}) - "
-        f"{len(res['identities'])} identity(ies), lifts {res['until']} UTC, "
-        f"{kicked} live session(s) dropped.\n"
-        f"Credentials unchanged; `/unfreeze {res['customer']}` to lift early."
-        + (f"\nNote: {reason}" if reason else "")
-    )
+    res["kicked"] = kicked
+    return res
+
+
+def _do_unfreeze(arg, actor):
+    """Lift a freeze. Raises ValueError; returns the result dict."""
+    import freeze as freeze_mod
+    conn = freeze_mod.connect()
+    try:
+        return freeze_mod.unfreeze(conn, arg, actor=actor)
+    finally:
+        conn.close()
+
+
+def _operator(update):
+    u = getattr(update, "effective_user", None)
+    return getattr(u, "username", None) or (str(u.id) if u else "operator")
+
+
+def _freeze_result_text(res, reason=None):
+    return (f"❄ Frozen `{res['customer']}` (id={res['customer_id']}) - "
+            f"{len(res['identities'])} identity(ies), lifts {res['until']} UTC, "
+            f"{res.get('kicked', 0)} live session(s) dropped.\n"
+            f"Credentials unchanged; `/unfreeze {res['customer']}` to lift early."
+            + (f"\nNote: {reason}" if reason else ""))
+
+
+# ---------------------------------------------------------------------------
+# /freeze + /unfreeze wizards: tap the person instead of typing a name.
+# Typed forms still work: /freeze <id|name> [30m|2h|7d] [reason].
+# ---------------------------------------------------------------------------
+def _fz_picker():
+    """(text, keyboard) listing clients; already-frozen ones are marked."""
+    import freeze as freeze_mod
+    custs = _pd_customers()
+    conn = freeze_mod.connect()
+    try:
+        frozen = {r["name"] for r in freeze_mod.frozen_customers(conn)}
+    finally:
+        conn.close()
+    if not custs:
+        return "No clients found.", None
+    kb = [[InlineKeyboardButton(("❄ " if c["name"] in frozen else "") + (c.get("display_name") or c["name"]),
+                                callback_data="fz:%s" % c["id"])] for c in custs[:40]]
+    kb.append([InlineKeyboardButton("Cancel", callback_data="fzx")])
+    return ("*Freeze a client* — tap the person to freeze:\n\n"
+            "already-frozen clients are marked with ❄. `/freeze <name> [30m|2h|7d]` still works."), InlineKeyboardMarkup(kb)
+
+
+def _fz_dur_kb():
+    kb = [[InlineKeyboardButton(label, callback_data="fzd:%d" % mins)] for label, mins in FZ_DURATIONS]
+    kb.append([InlineKeyboardButton("« Back", callback_data="fzb"),
+               InlineKeyboardButton("Cancel", callback_data="fzx")])
+    return InlineKeyboardMarkup(kb)
+
+
+def _fz_clear(context):
+    for k in ("fz_cid", "fz_name", "fz_min", "fz_label"):
+        context.user_data.pop(k, None)
+
+
+async def fz_pick(update, context):
+    """Entry point: /freeze with no arguments -> the client picker."""
+    text, kb = _fz_picker()
+    if kb is None:
+        await update.message.reply_text(text)
+        return ConversationHandler.END
+    await update.message.reply_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=kb)
+    return FZ_PICK
+
+
+async def fz_person(update, context):
+    q = update.callback_query
+    await q.answer()
+    cid = int(q.data.split(":", 1)[1])
+    import app
+    row = app.db_query("SELECT id, name, display_name FROM customers WHERE id = ?", (cid,))
+    if not row:
+        await _safe_edit_text(q, "That client no longer exists.")
+        return ConversationHandler.END
+    c = row[0]
+    context.user_data["fz_cid"] = c["id"]
+    context.user_data["fz_name"] = c.get("display_name") or c["name"]
+    await _safe_edit_text(q, "*Freeze %s* — for how long?" % _md(context.user_data["fz_name"]),
+                          parse_mode=ParseMode.MARKDOWN, reply_markup=_fz_dur_kb())
+    return FZ_DUR
+
+
+async def fz_duration(update, context):
+    q = update.callback_query
+    await q.answer()
+    if q.data == "fzb":
+        text, kb = _fz_picker()
+        await _safe_edit_text(q, text, parse_mode=ParseMode.MARKDOWN, reply_markup=kb)
+        return FZ_PICK
+    minutes = int(q.data.split(":", 1)[1])
+    label = dict((m, l) for l, m in FZ_DURATIONS).get(minutes, "%d min" % minutes)
+    context.user_data["fz_min"] = minutes
+    context.user_data["fz_label"] = label
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("❄ Freeze now", callback_data="fzy")],
+        [InlineKeyboardButton("« Back", callback_data="fzb"),
+         InlineKeyboardButton("Cancel", callback_data="fzx")]])
+    await _safe_edit_text(q,
+        "*Confirm freeze*\n\nClient: *%s*\nFor: *%s*\n\nNew tunnels are refused immediately and live "
+        "sessions are dropped. Credentials are never touched. The paid clock pauses "
+        "while frozen." % (_md(context.user_data["fz_name"]), label),
+        parse_mode=ParseMode.MARKDOWN, reply_markup=kb)
+    return FZ_CONFIRM
+
+
+async def fz_confirm(update, context):
+    q = update.callback_query
+    await q.answer()
+    if q.data == "fzx":
+        _fz_clear(context)
+        await _safe_edit_text(q, "Freeze cancelled.")
+        return ConversationHandler.END
+    cid = context.user_data.get("fz_cid")
+    minutes = context.user_data.get("fz_min")
+    if not cid or not minutes:
+        await _safe_edit_text(q, "Freeze session expired — run /freeze again.")
+        return ConversationHandler.END
+    audit("freeze", arg=str(cid), minutes=minutes, via="wizard")
+    try:
+        res = _do_freeze(cid, minutes, actor="telegram:" + _operator(update))
+    except ValueError as e:
+        await _safe_edit_text(q, "Freeze refused: %s" % e)
+        _fz_clear(context)
+        return ConversationHandler.END
+    await _safe_edit_text(q, _freeze_result_text(res), parse_mode=ParseMode.MARKDOWN)
+    _fz_clear(context)
+    return ConversationHandler.END
+
+
+async def fz_cancel(update, context):
+    _fz_clear(context)
+    await update.message.reply_text("Freeze cancelled.")
+    return ConversationHandler.END
+
+
+def _ufz_picker():
+    """(text, keyboard) listing only frozen clients, with their lift time."""
+    import freeze as freeze_mod
+    conn = freeze_mod.connect()
+    try:
+        rows = freeze_mod.frozen_customers(conn)
+    finally:
+        conn.close()
+    if not rows:
+        return "No client is currently frozen.", None
+    kb = [[InlineKeyboardButton("%s (lifts %s)" % ((r.get("display_name") or r["name"]), r["until_dt"]),
+                                callback_data="ufz:%s" % r["id"])] for r in rows[:40]]
+    kb.append([InlineKeyboardButton("Cancel", callback_data="ufzx")])
+    return ("*Unfreeze a client* — tap the person to lift the freeze:\n\n"
+            "Credentials were never changed, so the device reconnects as-is."), InlineKeyboardMarkup(kb)
+
+
+async def ufz_pick(update, context):
+    """Entry point: /unfreeze with no arguments -> the frozen-client picker."""
+    text, kb = _ufz_picker()
+    if kb is None:
+        await update.message.reply_text(text)
+        return ConversationHandler.END
+    await update.message.reply_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=kb)
+    return UFZ_PICK
+
+
+async def ufz_person(update, context):
+    q = update.callback_query
+    await q.answer()
+    cid = int(q.data.split(":", 1)[1])
+    context.user_data["ufz_cid"] = cid
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("☀ Lift the freeze", callback_data="ufzy")],
+                               [InlineKeyboardButton("Cancel", callback_data="ufzx")]])
+    await _safe_edit_text(q, "Lift the freeze for client id `%d`?\n\nTheir paid clock resumes and the "
+                             "frozen time is returned." % cid,
+                          parse_mode=ParseMode.MARKDOWN, reply_markup=kb)
+    return UFZ_CONFIRM
+
+
+async def ufz_confirm(update, context):
+    q = update.callback_query
+    await q.answer()
+    cid = context.user_data.get("ufz_cid")
+    if q.data == "ufzx":
+        context.user_data.pop("ufz_cid", None)
+        await _safe_edit_text(q, "Unfreeze cancelled.")
+        return ConversationHandler.END
+    if not cid:
+        await _safe_edit_text(q, "Unfreeze session expired — run /unfreeze again.")
+        return ConversationHandler.END
+    audit("unfreeze", arg=str(cid), via="wizard")
+    try:
+        res = _do_unfreeze(cid, actor="telegram:" + _operator(update))
+    except ValueError as e:
+        await _safe_edit_text(q, "Unfreeze refused: %s" % e)
+        context.user_data.pop("ufz_cid", None)
+        return ConversationHandler.END
+    if not res["identities"]:
+        await _safe_edit_text(q, "Not frozen: `%s`." % _md(res["customer"]), parse_mode=ParseMode.MARKDOWN)
+    else:
+        clock = res.get("clock") or {}
+        extra = (" Clock resumed → expires %s." % clock["expires_at"]) if clock.get("compensated_seconds") else ""
+        await _safe_edit_text(q, "☀ Unfrozen `%s` — %d identity(ies) released.%s"
+                              % (_md(res["customer"]), len(res["identities"]), extra),
+                              parse_mode=ParseMode.MARKDOWN)
+    context.user_data.pop("ufz_cid", None)
+    return ConversationHandler.END
+
+
+async def ufz_cancel(update, context):
+    context.user_data.pop("ufz_cid", None)
+    await update.message.reply_text("Unfreeze cancelled.")
+    return ConversationHandler.END
+
+
+async def cmd_freeze(update, context):
+    """TEMP suspend: deny NEW authentications until the duration elapses.
+
+    No arguments -> the tap-to-pick wizard. With arguments, freezes immediately.
+    Credentials are never touched (see freeze.py) -- unfreeze is a delete, so
+    the device reconnects with the profile it already has.
+    """
+    if not context.args:
+        return await fz_pick(update, context)
+    arg = context.args[0]
+    dur = context.args[1] if len(context.args) > 1 else "24h"
+    reason = " ".join(context.args[2:]) or None
+    try:
+        minutes = _parse_duration(dur)
+    except ValueError as e:
+        await update.message.reply_text(f"Bad duration: {e}")
+        return ConversationHandler.END
+    audit("freeze", arg=arg, minutes=minutes)
+    try:
+        res = _do_freeze(arg, minutes, actor="telegram:" + _operator(update), reason=reason)
+    except ValueError as e:
+        await update.message.reply_text(f"Freeze refused: {e}")
+        return ConversationHandler.END
+    await update.message.reply_text(_freeze_result_text(res, reason), parse_mode=ParseMode.MARKDOWN)
+    return ConversationHandler.END
 
 
 async def cmd_unfreeze(update, context):
+    """No arguments -> pick a frozen client from buttons; with an argument, lifts immediately."""
     if not context.args:
-        await update.message.reply_text("Usage: /unfreeze <id|name>")
-        return
+        return await ufz_pick(update, context)
     arg = context.args[0]
-    import freeze as freeze_mod
-    operator = getattr(update.effective_user, "username", None) or str(update.effective_user.id)
     audit("unfreeze", arg=arg)
-    conn = freeze_mod.connect()
     try:
-        res = freeze_mod.unfreeze(conn, arg, actor=f"telegram:{operator}")
+        res = _do_unfreeze(arg, actor="telegram:" + _operator(update))
     except ValueError as e:
         await update.message.reply_text(f"Unfreeze refused: {e}")
-        return
-    finally:
-        conn.close()
+        return ConversationHandler.END
     if not res["identities"]:
         await update.message.reply_text(f"`{res['customer']}` was not frozen.")
-        return
+        return ConversationHandler.END
     await update.message.reply_text(
         f"☀ Unfrozen `{res['customer']}` - {len(res['identities'])} identity(ies) released. "
         f"Credentials were never changed; the device reconnects with its existing profile."
     )
+    return ConversationHandler.END
 
 
 def disconnect_via_coa(eap_identity: str, block_seconds: int = 0) -> tuple[bool, str]:
@@ -3385,6 +3595,10 @@ async def cmd_audit(update, context):
 # Append-only log kept purely for records. Nothing here touches expiry, RADIUS, charon or
 # the tunnel; the only external read is customers(name/display_name) and tiers(price hint).
 PD_SELECT, PD_TIER, PD_AMOUNT, PD_CUR, PD_CONFIRM = range(30, 35)
+FZ_PICK, FZ_DUR, FZ_CONFIRM, UFZ_PICK, UFZ_CONFIRM = range(40, 45)
+
+# Duration buttons offered by the /freeze wizard (label, minutes).
+FZ_DURATIONS = [("1 hour", 60), ("6 hours", 360), ("24 hours", 1440), ("7 days", 10080), ("30 days", 43200)]
 
 PAY_CURRENCIES = [
     ("ZAR", "Rand (R)"),
@@ -3892,8 +4106,8 @@ BOT_COMMANDS = [
     ("creds",      cmd_creds,      "Show credentials for a customer/device"),
     ("disable",    cmd_disable,    "Disable a customer or device"),
     ("enable",     cmd_enable,     "Re-enable a customer or device"),
-    ("freeze",     cmd_freeze,     "Temporary freeze: deny new tunnels, auto-lifts"),
-    ("unfreeze",   cmd_unfreeze,   "Lift a freeze (credentials untouched)"),
+    ("freeze",     cmd_freeze,     "Freeze a client (tap to pick) - temp, auto-lifts"),
+    ("unfreeze",   cmd_unfreeze,   "Unfreeze a client (tap to pick)"),
     ("disconnect", cmd_disconnect, "Force-disconnect a live session"),
     ("logs",       cmd_logs,       "Recent RADIUS auth events (last 30, 7d)"),
     ("bake",       cmd_bake,       "Generate a baked Windows .ps1 installer for a customer"),
@@ -4110,6 +4324,42 @@ def build_application() -> Application:
     )
     paid_conv.persistence_ref = persistence
     application.add_handler(paid_conv)
+
+    # /freeze and /unfreeze wizards: tap a client instead of typing a name.
+    # Registered before the BOT_COMMANDS loop so they claim the commands.
+    freeze_conv = MultiWorkerConversationHandler(
+        entry_points=[CommandHandler("freeze", cmd_freeze, filters=whitelist)],
+        states={
+            FZ_PICK: [CallbackQueryHandler(fz_person, pattern=r"^fz:\d+$"),
+                      CallbackQueryHandler(fz_confirm, pattern=r"^fzx$")],
+            FZ_DUR: [CallbackQueryHandler(fz_duration, pattern=r"^fzd:\d+$"),
+                     CallbackQueryHandler(fz_duration, pattern=r"^fzb$"),
+                     CallbackQueryHandler(fz_confirm, pattern=r"^fzx$")],
+            FZ_CONFIRM: [CallbackQueryHandler(fz_confirm, pattern=r"^fzy$"),
+                         CallbackQueryHandler(fz_duration, pattern=r"^fzb$"),
+                         CallbackQueryHandler(fz_confirm, pattern=r"^fzx$")],
+        },
+        fallbacks=[CommandHandler("cancel", fz_cancel)],
+        persistent=True,
+        name="freeze_conv",
+    )
+    freeze_conv.persistence_ref = persistence
+    application.add_handler(freeze_conv)
+
+    unfreeze_conv = MultiWorkerConversationHandler(
+        entry_points=[CommandHandler("unfreeze", cmd_unfreeze, filters=whitelist)],
+        states={
+            UFZ_PICK: [CallbackQueryHandler(ufz_person, pattern=r"^ufz:\d+$"),
+                       CallbackQueryHandler(ufz_confirm, pattern=r"^ufzx$")],
+            UFZ_CONFIRM: [CallbackQueryHandler(ufz_confirm, pattern=r"^ufzy$"),
+                          CallbackQueryHandler(ufz_confirm, pattern=r"^ufzx$")],
+        },
+        fallbacks=[CommandHandler("cancel", ufz_cancel)],
+        persistent=True,
+        name="unfreeze_conv",
+    )
+    unfreeze_conv.persistence_ref = persistence
+    application.add_handler(unfreeze_conv)
 
     for name, handler, _desc in BOT_COMMANDS:
         application.add_handler(CommandHandler(name, handler, filters=whitelist))
